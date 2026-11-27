@@ -71,38 +71,138 @@ const schema = {
         <option>Office Drylining</option>
       </select>
       <textarea name="details" placeholder="Project details (optional)" rows="3" style="padding:0.75rem 1rem;border:1px solid var(--border);border-radius:var(--radius);font-size:0.9375rem;font-family:inherit;resize:vertical;"></textarea>
+      <label style="font-size:0.8125rem;color:var(--text-light);margin-top:0.25rem;">Drawings / tender pack <span style="opacity:0.7;">(optional)</span></label>
+      <input type="file" name="attachments" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.heic,.dwg,.doc,.docx,.xls,.xlsx,.zip,.msg,.txt,.csv" style="padding:0.625rem 0.75rem;border:1px dashed var(--border);border-radius:var(--radius);font-size:0.875rem;background:var(--white);color:var(--text);" />
+      <small style="font-size:0.75rem;color:var(--text-light);line-height:1.4;">PDF, JPG, PNG, DWG, DOCX, XLSX, ZIP — up to 10MB each (30MB total, 5 files).</small>
       <button type="submit" class="btn btn-primary" id="quoteSubmitBtn" style="width:100%;margin-top:0.25rem;">Request Free Quote</button>
       <div id="quoteFormMessage" style="font-size:0.875rem;margin-top:0.5rem;display:none;"></div>
     </form>
 
     <script>
-      (function() {
+      import { upload } from '@vercel/blob/client';
+      (function () {
         var form = document.getElementById('quoteForm');
         var btn = document.getElementById('quoteSubmitBtn');
         var msg = document.getElementById('quoteFormMessage');
         if (!form) return;
+
+        var fileInput = form.querySelector('input[type="file"]');
+        var APP_ID = 'edinburgh';
+
+        function showError(text) {
+          if (!msg) return;
+          msg.style.display = 'block';
+          msg.style.color = '#c41e3a';
+          msg.textContent = text;
+        }
+        function showSuccess(text) {
+          if (!msg) return;
+          msg.style.display = 'block';
+          msg.style.color = '#15803d';
+          msg.textContent = text;
+          form.reset();
+        }
+        function setProgress(label) {
+          if (btn) { btn.disabled = true; btn.textContent = label; }
+        }
+
+        function uploadToBlob(file, pathname) {
+          return upload(pathname, file, {
+            access: 'public',
+            handleUploadUrl: '/api/quote-upload-token',
+          }).then(function(blob) {
+            return {
+              filename: file.name,
+              url: blob.url,
+              size: file.size,
+              mime: file.type || blob.contentType || 'application/octet-stream',
+            };
+          });
+        }
+
+        function safeFilename(name) {
+          return (name || 'attachment').replace(/[^\w.\-]+/g, '_').slice(0, 120);
+        }
+
         form.addEventListener('submit', function(e) {
           e.preventDefault();
-          if (btn) { btn.disabled = true; btn.textContent = 'Sending...'; }
           if (msg) { msg.style.display = 'none'; }
-          var data = new FormData(form);
-          var payload = {};
-          data.forEach(function(v, k) { payload[k] = v; });
-          fetch(form.action, {
-            method: 'POST',
-            body: JSON.stringify(payload),
-            headers: { 'Content-Type': 'application/json' },
-            mode: 'no-cors'
-          }).then(function(r) {
-            if (r.ok || r.status === 0) {
-              if (msg) { msg.style.display = 'block'; msg.style.color = '#15803d'; msg.textContent = 'Thank you! We will be in touch within 24 hours.'; }
-              form.reset();
+
+          var files = fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+          var hasFiles = files.length > 0;
+
+          if (!hasFiles) {
+            setProgress('Sending...');
+            var data = new FormData(form);
+            var payload = {};
+            data.forEach(function(v, k) { payload[k] = v; });
+            fetch(form.action, {
+              method: 'POST',
+              body: JSON.stringify(payload),
+              headers: { 'Content-Type': 'application/json' },
+              mode: 'no-cors'
+            }).then(function(r) {
+              if (r.ok || r.status === 0) {
+                showSuccess('Thank you! We will be in touch within 24 hours.');
+              } else {
+                throw new Error('Status ' + r.status);
+              }
+            }).catch(function() {
+              showError('Something went wrong. Please call us or try again.');
+            }).finally(function() {
+              if (btn) { btn.disabled = false; btn.textContent = 'Request Free Quote'; }
+            });
+            return;
+          }
+
+          var ts = new Date().toISOString().replace(/[:.]/g, '-');
+          var batchId = (crypto && crypto.randomUUID ? crypto.randomUUID().split('-')[0] : Math.random().toString(36).slice(2, 10));
+
+          var uploaded = [];
+          var i = 0;
+          function uploadNext() {
+            if (i >= files.length) return Promise.resolve();
+            var file = files[i++];
+            var pathname = 'leads/' + APP_ID + '/' + ts + '-' + batchId + '/' + safeFilename(file.name);
+            setProgress('Uploading ' + i + '/' + files.length + '...');
+            return uploadToBlob(file, pathname)
+              .then(function(result) {
+                uploaded.push({
+                  filename: file.name,
+                  url: result.url,
+                  size: file.size,
+                  mime: file.type || 'application/octet-stream',
+                });
+              })
+              .then(uploadNext);
+          }
+
+          uploadNext().then(function() {
+            setProgress('Sending...');
+            var data = new FormData(form);
+            var payload = {};
+            data.forEach(function(v, k) { payload[k] = v; });
+            payload.file_urls = uploaded;
+            payload.upload_id = batchId;
+            return fetch('/api/submit-quote', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+          })
+          .then(function(r) { return r.json().then(function(j) { return { ok: r.ok, body: j }; }); })
+          .then(function(res) {
+            if (res.ok && res.body && res.body.ok) {
+              var n = res.body.file_count || 0;
+              showSuccess('Thank you. Your quote request and ' + n + ' attachment' + (n === 1 ? '' : 's') + ' have been received — we will be in touch within 24 hours.');
             } else {
-              throw new Error('Status ' + r.status);
+              throw new Error('Submit failed');
             }
-          }).catch(function(err) {
-            if (msg) { msg.style.display = 'block'; msg.style.color = '#c41e3a'; msg.textContent = 'Something went wrong. Please call us or try again.'; }
-          }).finally(function() {
+          })
+          .catch(function(err) {
+            showError(err.message || 'Upload failed. Please call us on FREEPHONE 0800 820 3850 or try again.');
+          })
+          .finally(function() {
             if (btn) { btn.disabled = false; btn.textContent = 'Request Free Quote'; }
           });
         });
